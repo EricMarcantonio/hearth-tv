@@ -1,0 +1,42 @@
+[Unit]
+# One instance per user: hearth-tv@<user>.service runs the TV as <user>.
+# cage gives the shim a fullscreen Wayland seat on the TV; the shim owns the
+# library, the profiles and playback.
+Description=Jellyfin client on the TV for %i (cage + jellyfin-mpv-shim)
+Documentation=https://github.com/EricMarcantonio/hearth-tv
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+# The unit takes tty1 for its PAM session (that is what gets it a seat), so the
+# console getty must not be sitting on it.
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+
+[Service]
+User=%i
+# PAMName=login with TTYPath is what makes logind hand this process a seat.
+# Without a seat cage cannot take the DRM device and the unit dies with no
+# display at all. The same session gives the user /run/user/<uid>; the
+# launcher falls back to that path when the session did not export it.
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+Environment=XDG_SESSION_TYPE=wayland
+# /dev/dri/card0 is root:video, /dev/dri/renderD128 root:render, /dev/snd/*
+# root:audio - a plain user is in none of them by default, which is why
+# `aplay -l` as that user says "no soundcards found".
+SupplementaryGroups=video render audio
+# The launcher builds the shim's configuration, picks the HDMI card the TV is
+# on (either port, Pi 3 or 4), then execs cage with the shim, so the unit still
+# tracks cage itself.
+ExecStart=/usr/lib/hearth-tv/jellyfin-tv-start
+# cage itself aborts on termination (wl_display_terminate assertion), so an
+# exit is normal here and the unit is what brings the TV back.
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+# The Pi boots to multi-user.target (there is no display manager), so
+# graphical.target never comes up and a unit wanted only by it never starts.
+WantedBy=multi-user.target

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Put the package's conf.json keys into the shim's own conf.json.
+
+The shim rewrites conf.json in its full form (every setting, its own order)
+whenever it saves, so copying the short defaults file over it "changes" on every
+run, and doing that under a running shim loses the copy when it exits
+(jellyfin-tv-start runs this before the shim starts, so it never races one). This
+compares only the keys the defaults file sets and writes only when one differs.
+
+A key absent from the defaults file is left exactly as the shim has it — it is not
+removed. `null` is a real value here (`audio_device`, `force_video_codec` mean
+"let mpv decide"), so it cannot double as a deletion marker. To turn a feature
+off, set it to what off means: kiosk mode is off when `kiosk_server` is "".
+
+Usage: merge-conf WANTED_JSON DEST_JSON [--check]
+Prints "same" or "changed". --check writes nothing.
+Called by jellyfin-tv-start before every start of the shim.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+wanted_path, dest_path = sys.argv[1], sys.argv[2]
+check = "--check" in sys.argv[3:]
+
+with open(wanted_path) as f:
+    want = json.load(f)
+
+
+def read_dest():
+    """(the shim's keys, unreadable?) — a file we cannot parse is not ours to
+    fail on. The shim writes this file itself, and a truncated one would
+    otherwise stop every play until somebody ssh'd in."""
+    try:
+        with open(dest_path) as f:
+            have = json.load(f)
+    except FileNotFoundError:
+        return None, False
+    except ValueError:
+        return None, True
+    return (have, False) if isinstance(have, dict) else (None, True)
+
+
+have, unreadable = read_dest()
+
+# `k in have`, not `have.get(k)`: a missing key answers None, which is exactly
+# what a null value looks like, so `audio_device` would never be written.
+if have is not None and all(k in have and have[k] == v
+                            for k, v in want.items()):
+    print("same")
+    sys.exit(0)
+
+print("changed")
+if check:
+    sys.exit(0)
+
+merged = dict(have or {})
+merged.update(want)
+
+# Keep the unreadable one where somebody can look at it (it holds no login of
+# its own, so this is about not silently discarding a configuration).
+if unreadable and os.path.exists(dest_path):
+    shutil.copyfile(dest_path, dest_path + ".bad")
+
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(dest_path)))
+with os.fdopen(fd, "w") as f:
+    json.dump(merged, f, indent=4)
+    f.write("\n")
+os.replace(tmp, dest_path)

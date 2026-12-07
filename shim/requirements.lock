@@ -1,0 +1,25 @@
+# The TV's Python dependencies, pinned.
+#
+# Taken from a clean venv on a Raspberry Pi 4 (Raspberry Pi OS trixie, arm64)
+# after installing the wheel, so the versions are the ones that really resolve
+# for that machine. To regenerate (when UPSTREAM changes), in a debian:trixie
+# arm64 container with python3-venv, libmpv2 and the wheel from
+# `shim/build.sh build`:
+#
+#   python3 -m venv /tmp/lock && /tmp/lock/bin/pip install <wheel> &&
+#   /tmp/lock/bin/pip freeze | grep -v ^jellyfin-mpv-shim
+#
+# scripts/build-in-container.sh installs the wheel with `-c` this file, so a
+# rebuilt wheel or an upstream release cannot quietly change a version on the
+# TV. scripts/smoke.sh then checks that every package listed here is installed
+# at exactly the pinned version.
+certifi==2026.7.22
+charset-normalizer==3.5.2
+idna==3.20
+jellyfin-apiclient-python==1.20.0
+pillow==12.3.0
+python-mpv==1.0.8
+python-mpv-jsonipc==1.4.0
+requests==2.34.2
+urllib3==2.8.0
+websocket-client==1.9.2

@@ -1,0 +1,16 @@
+[Unit]
+# The TV's network watchdog (/usr/lib/hearth-tv/wifi-watchdog). It is started
+# by hearth-tv-wifi-watchdog.timer, once a minute; on a healthy network it says
+# nothing and exits.
+Description=TV network watchdog (wifi link, default route, tailscaled)
+Documentation=https://github.com/EricMarcantonio/hearth-tv
+After=NetworkManager.service tailscaled.service
+
+[Service]
+Type=oneshot
+# Optional WIFI_CONN=<NetworkManager connection name> and other overrides.
+EnvironmentFile=-/etc/hearth/wifi-watchdog.env
+ExecStart=/usr/lib/hearth-tv/wifi-watchdog
+# It reboots the box when it cannot fix the network, so no Restart: a retry
+# loop here would fight the timer, and the timer is the retry loop.
+Restart=no

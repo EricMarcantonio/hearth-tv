@@ -1,0 +1,14 @@
+# The shim lives in a Python virtualenv under /opt/hearth-tv, built at that
+# path so every shebang and pyvenv.cfg entry is right. It holds pinned wheels
+# from PyPI (shim/requirements.lock), not Debian packages, because the shim
+# needs versions Debian does not ship. The tags below all follow from that.
+hearth-tv: dir-or-file-in-opt [opt/hearth-tv/*]
+# Pillow's manylinux wheel bundles its image libraries (pillow.libs).
+hearth-tv: embedded-library *
+# Those wheels are built by upstream, not stripped by us, and their ELF
+# objects declare no libc dependency; python3 (and so libc6) is a dependency.
+hearth-tv: unstripped-binary-or-object *
+hearth-tv: missing-dependency-on-libc *
+# The venv's bin/ scripts name the venv's own python3 (a symlink to
+# /usr/bin/python3), which is what makes it the venv.
+hearth-tv: wrong-path-for-interpreter *

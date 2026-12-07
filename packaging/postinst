@@ -1,0 +1,36 @@
+#!/bin/sh
+# The wifi watchdog timer is enabled and started (the dh_installsystemd
+# convention). hearth-tv@<user>.service is NOT: whoever installs the package
+# picks the user and runs `systemctl enable --now hearth-tv@<user>`.
+set -e
+
+# Byte-code for the venv, so the shim starts quickly on a slow SD card. It is
+# not part of the package; postrm removes it.
+if [ "$1" = "configure" ]; then
+	/opt/hearth-tv/bin/python3 -m compileall -q /opt/hearth-tv/lib >/dev/null 2>&1 || true
+fi
+
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+	# This only removes masks created by deb-systemd-helper on package removal.
+	deb-systemd-helper unmask 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	# was-enabled defaults to true, so a new installation runs enable.
+	if deb-systemd-helper --quiet was-enabled 'hearth-tv-wifi-watchdog.timer'; then
+		deb-systemd-helper enable 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	else
+		deb-systemd-helper update-state 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	fi
+fi
+
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		if [ -n "$2" ]; then
+			_action=restart
+		else
+			_action=start
+		fi
+		deb-systemd-invoke $_action 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	fi
+fi
+
+exit 0

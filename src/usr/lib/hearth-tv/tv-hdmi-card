@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Print the ALSA card that carries the TV's sound: the one behind whichever
+# HDMI port has a display on it. A Pi 4 has two ports and two cards (HDMI-A-1
+# is vc4hdmi0, HDMI-A-2 is vc4hdmi1); a Pi 3 has one of each, named vc4hdmi.
+#
+# A TV in standby can stop asserting hotplug, so with nothing connected the
+# last card that had a display wins, then the first HDMI card. Exits 1 when the
+# host has no HDMI card at all.
+#
+# TV_SYSFS, TV_PROC and TV_HDMI_STATE exist so tests/test_tv_hdmi_card.sh can
+# point it at a fake /sys and /proc.
+set -euo pipefail
+SYSFS=${TV_SYSFS:-/sys}
+PROC=${TV_PROC:-/proc}
+STATE=${TV_HDMI_STATE:-$HOME/.config/jellyfin-mpv-shim/last-hdmi-card}
+
+has_card() { [ -n "$1" ] && [ -d "$PROC/asound/$1" ]; }
+
+# card_for_port N -> the ALSA card for connector HDMI-A-N, if this host has it.
+card_for_port() {
+  if has_card "vc4hdmi$(($1 - 1))"; then echo "vc4hdmi$(($1 - 1))"
+  elif [ "$1" = 1 ] && has_card vc4hdmi; then echo vc4hdmi
+  fi
+}
+
+for status in "$SYSFS"/class/drm/card*-HDMI-A-*/status; do
+  [ "$(cat "$status" 2>/dev/null)" = connected ] || continue
+  port=${status%/status}; port=${port##*HDMI-A-}
+  card=$(card_for_port "$port")
+  if [ -n "$card" ]; then
+    mkdir -p "$(dirname "$STATE")" && echo "$card" >"$STATE" || true
+    echo "$card"; exit 0
+  fi
+done
+
+last=$(cat "$STATE" 2>/dev/null || true)
+if has_card "$last"; then echo "$last"; exit 0; fi
+for card in vc4hdmi0 vc4hdmi; do
+  if has_card "$card"; then echo "$card"; exit 0; fi
+done
+echo "tv-hdmi-card: no HDMI sound card on this host" >&2
+exit 1

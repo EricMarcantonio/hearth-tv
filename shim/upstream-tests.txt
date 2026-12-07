@@ -1,0 +1,34 @@
+# The upstream tests that cover the files kiosk.patch edits.
+#
+# One module per line, run by `build.sh build` against the freshly patched
+# tree, before the wheel is made. Our own tests only see what we added; the
+# patch inserts itself into upstream's login, player and user-store code, and
+# "our own tests only" missed a kiosk view that no route reached (2026-10-05).
+#
+# Only modules that pass on a *pristine* 3.0.0 sdist can gate a build, because
+# this build runs where no mpv binary exists. These are known NOT to run here
+# and are therefore not listed — all fail identically on an unpatched tree:
+#
+#   tests.test_player_locking      needs an mpv (player.py builds one at import)
+#   tests.test_player_auth_scope   needs an mpv
+#   tests.test_settings_nullable   needs an mpv
+#   tests.test_conf_file_encoding  fails on the sdist itself
+#   tests.test_module_paths        fails on the sdist itself
+#   tests.test_user_policy         needs tests/_shell_harness, not shipped
+#   tests.test_shell_routing       needs tests/_shell_harness, not shipped
+#
+# When bumping UPSTREAM, re-check: a module that starts failing because the
+# patch is stale must be fixed, not delisted.
+
+tests.test_users                  # users.py (the per-user store, and save())
+tests.test_user_prefs             # users.py (per-user preferences)
+tests.test_credentials_save       # clients.py, users.py (no login to disk)
+tests.test_gateway_coupling       # clients.py (clientManager <-> gateway)
+tests.test_parallel_connect       # clients.py (connect_all)
+tests.test_settings_references    # conf.py (settings <-> config keys)
+tests.test_settings_mixins        # conf.py (settings accessors)
+tests.test_version                # constants.py (CLIENT_VERSION)
+tests.test_python_lua_constants   # constants.py (what the lua side reads)
+tests.test_last_server_and_load_ui # mpvtk_browser/auth.py (login, last server)
+tests.test_mpvtk_browser_mixins   # mpvtk_browser/auth.py, app.py (route table)
+tests.test_source_invariants      # mpvtk_browser/app.py (nav stack ownership)

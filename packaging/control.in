@@ -1,0 +1,22 @@
+Package: hearth-tv
+Version: @VERSION@
+Section: video
+Priority: optional
+Architecture: arm64
+Installed-Size: @SIZE@
+Maintainer: Eric Marcantonio <noreply@users.noreply.github.com>
+Depends: alsa-utils, cage, ffmpeg, iproute2, libmpv2, mpv, python3 (>= 3.13), python3 (<< 3.14)
+Recommends: network-manager
+Suggests: tailscale
+Homepage: https://github.com/EricMarcantonio/hearth-tv
+Description: Jellyfin TV client for the Raspberry Pi (kiosk build of jellyfin-mpv-shim)
+ Turns a Raspberry Pi running Raspberry Pi OS (trixie, arm64) into a Jellyfin
+ TV client: a patched jellyfin-mpv-shim in its own virtualenv, played through
+ mpv with the Pi's hardware HEVC decoder, on a fullscreen cage Wayland seat.
+ Nobody's login stays on the TV: it shows a quick-connect code and signs out
+ after idle.
+ .
+ The shim is upstream's pinned release plus a small kiosk patch. A systemd
+ template unit, hearth-tv@<user>.service, runs it; a timer-driven watchdog
+ brings a dead wifi link back. The household's own settings live in
+ /etc/hearth/tv.json.

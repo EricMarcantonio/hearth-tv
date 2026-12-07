@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+	find /opt/hearth-tv -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+	rmdir /opt/hearth-tv/lib/python3.13/site-packages /opt/hearth-tv/lib/python3.13 /opt/hearth-tv/lib /opt/hearth-tv 2>/dev/null || true
+fi
+
+if [ "$1" = "remove" ]; then
+	if [ -x /usr/bin/deb-systemd-helper ]; then
+		deb-systemd-helper mask 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	fi
+fi
+
+if [ "$1" = "purge" ]; then
+	if [ -x /usr/bin/deb-systemd-helper ]; then
+		deb-systemd-helper purge 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+		deb-systemd-helper unmask 'hearth-tv-wifi-watchdog.timer' >/dev/null || true
+	fi
+fi
+
+if [ -d /run/systemd/system ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+
+exit 0

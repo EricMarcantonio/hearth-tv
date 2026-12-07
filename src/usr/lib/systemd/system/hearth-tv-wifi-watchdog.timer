@@ -1,0 +1,15 @@
+[Unit]
+# Runs /usr/lib/hearth-tv/wifi-watchdog every minute.
+Description=Run the TV network watchdog every minute
+
+[Timer]
+# Two minutes after boot, so NetworkManager has had its first attempt at the
+# wifi and a slow DHCP round cannot be mistaken for a dead link; then every
+# minute after the previous run finished.
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=hearth-tv-wifi-watchdog.service
+
+[Install]
+WantedBy=timers.target

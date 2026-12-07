@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck
+        run: |
+          shellcheck --severity=warning src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
+            src/usr/lib/hearth-tv/wifi-watchdog scripts/*.sh shim/build.sh \
+            packaging/postinst packaging/prerm packaging/postrm
+      - name: nothing household-specific is in the repo
+        run: scripts/check-public.sh
+
+  deb:
+    # arm64 runner: the container is native, so the venv's compiled wheels
+    # match the Pi without emulation.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the .deb (upstream tests and smoke test run inside)
+        run: scripts/build-deb.sh
+      - name: lintian
+        run: scripts/lintian.sh dist/hearth-tv_*_arm64.deb
+      - name: Install into a fresh trixie container
+        run: scripts/install-test.sh dist/hearth-tv_*_arm64.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hearth-tv-deb
+          path: dist/*.deb
