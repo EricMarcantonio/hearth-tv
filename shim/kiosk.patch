@@ -1,0 +1,1555 @@
+diff -ruN
+--- a/jellyfin_mpv_shim/clients.py	2026-09-07 14:49:59
++++ b/jellyfin_mpv_shim/clients.py	2026-10-16 23:15:06
+@@ -3,6 +3,7 @@
+ from .conf import settings
+ from . import conffile
+ from .users import userManager
++from . import kiosk
+ from getpass import getpass
+ from .constants import CAPABILITIES, CLIENT_VERSION, USER_APP_NAME, USER_AGENT, APP_NAME
+ from .i18n import _
+@@ -490,6 +491,9 @@
+     def _adopt_active_user(self):
+         """Point our live credential list + device identity at the active user."""
+         self.credentials = userManager.credentials_for_active()
++        if kiosk.enabled():
++            # TV kiosk: whatever an older build saved is not ours to reuse.
++            self.credentials = []
+         self.device_id = userManager.active_device_id
+         self.device_name = userManager.active_device_name
+ 
+@@ -517,6 +521,9 @@
+         return self.connect_all()
+ 
+     def save_credentials(self):
++        # TV kiosk: a login lives in memory only; nothing about it touches disk.
++        if kiosk.enabled():
++            return
+         # Persist into the active user's record in users.json. Strip volatile
+         # runtime keys first (a stale "connected: true" is misleading on reload).
+         userManager.set_active_credentials(
+diff -ruN
+--- a/jellyfin_mpv_shim/conf.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/conf.py	2026-10-16 23:16:02
+@@ -140,6 +140,11 @@
+     # process, this is what makes a minimized app cost almost nothing.
+     mpv_idle_quit: bool = True
+     mpv_idle_quit_secs: int = 300
++    # TV kiosk (homelab pi-client/shim/kiosk.patch). Empty kiosk_server = off.
++    kiosk_server: str = ""
++    kiosk_idle_minutes: int = 10
++    kiosk_pause_minutes: int = 30
++    kiosk_screensaver_minutes: int = 3
+     direct_paths: bool = False
+     remote_direct_paths: bool = False
+     path_substitutions: list = []
+@@ -217,6 +222,10 @@
+     transcode_hevc: bool = False
+     transcode_av1: bool = False
+     transcode_4k: bool = False
++    # TV kiosk (kiosk.patch): the 4K cap binds only a non-SDR source. The Pi
++    # decodes 4K SDR and scales it to the panel itself; HDR is transcoded
++    # anyway, and the server tone-maps in real time only at 1080p.
++    transcode_4k_hdr_only: bool = False
+     # Off by default: mpv handles Dolby Vision natively now, so force-
+     # transcoding it to SDR costs server CPU and loses the HDR presentation
+     # for no benefit. CONFIG_VERSION 1 migrates existing configs off it.
+diff -ruN
+--- a/jellyfin_mpv_shim/constants.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/constants.py	2026-10-16 23:15:06
+@@ -5,7 +5,7 @@
+ # how a Linux desktop finds the window's icon — see player.py's x11_name /
+ # wayland_app_id. Changing one without the others loses the icon silently.
+ DESKTOP_ID = "com.github.iwalton3.jellyfin-mpv-shim"
+-CLIENT_VERSION = "3.0.0"
++CLIENT_VERSION = "3.0.0+kiosk.1"
+ USER_AGENT = "Jellyfin-MPV-Shim/%s" % CLIENT_VERSION
+ CAPABILITIES = {
+     "PlayableMediaTypes": ["Video"],
+@@ -42,3 +42,6 @@
+         "PlayMediaSource",
+     ],
+ }
++
++# Set by the homelab TV patch (pi-client/shim/kiosk.patch); the Pi's test reads it.
++KIOSK_PATCH = 1
+diff -ruN
+--- a/jellyfin_mpv_shim/kiosk.py	1969-12-31 19:00:00
++++ b/jellyfin_mpv_shim/kiosk.py	2026-10-16 23:15:06
+@@ -0,0 +1,98 @@
++"""TV kiosk decisions: when to cover a paused frame, stop, and sign out.
++
++Pure: no mpv, no server, no clock of its own. kiosk_runtime.py feeds it the
++player's state every few seconds and carries out what it returns.
++Spec: homelab docs/superpowers/specs/2026-10-05-pi-tv-claim-design.md.
++"""
++from .conf import settings
++
++
++def enabled() -> bool:
++    return bool(settings.kiosk_server)
++
++
++class KioskClock:
++    """idle_s after nothing is loaded -> sign_out. A pause shows the
++    screensaver after saver_s and stops playback after pause_s (which then
++    starts the idle clock). Any playing frame resets everything."""
++
++    def __init__(self, idle_s: float, pause_s: float, saver_s: float):
++        self.idle_s, self.pause_s, self.saver_s = idle_s, pause_s, saver_s
++        self.reset()
++
++    def reset(self):
++        self._idle_since = None
++        self._paused_since = None
++        self._saver = False
++        self._signed_out = False
++
++    def tick(self, now: float, has_video: bool, paused: bool) -> list:
++        actions = []
++        if has_video:
++            self._idle_since = None
++            self._signed_out = False
++            if not paused:
++                self._paused_since = None
++                if self._saver:
++                    self._saver = False
++                    actions.append("saver_off")
++                return actions
++            if self._paused_since is None:
++                self._paused_since = now
++            held = now - self._paused_since
++            if held >= self.pause_s:
++                if self._saver:
++                    self._saver = False
++                    actions.append("saver_off")
++                self._paused_since = None
++                actions.append("stop")
++            elif held >= self.saver_s and not self._saver:
++                self._saver = True
++                actions.append("saver_on")
++            return actions
++        # nothing loaded
++        self._paused_since = None
++        if self._saver:
++            self._saver = False
++            actions.append("saver_off")
++        if self._idle_since is None:
++            self._idle_since = now
++        elif not self._signed_out and now - self._idle_since >= self.idle_s:
++            self._signed_out = True
++            actions.append("sign_out")
++        return actions
++
++
++# clients.QUICK_CONNECT_TIMEOUT_SECS is 300; a wait shorter than this ended
++# because something failed, not because the code expired.
++QUICK_CONNECT_FULL_WAIT_S = 280
++
++
++class CodeRetry:
++    """How long to wait before asking for a new Quick Connect code."""
++
++    def __init__(self, base_s: float = 30.0):
++        self.base_s = base_s
++
++    def next_delay(self, failed: bool) -> float:
++        return self.base_s if failed else 0.0
++
++
++def overlay_format(data) -> str:
++    """mpv's osd-overlay format for a screensaver draw, or 'none' to clear.
++
++    Pure so it is testable without an mpv: player.kiosk_overlay is the
++    locked door that sends it.
++    """
++    return "ass-events" if data else "none"
++
++
++def drift_position(now, period_s, w, h, box_w, box_h, margin=40):
++    """Top-left for a box that jumps to a new spot once per period_s."""
++    step = int(now // period_s)
++    span_x = max(1, w - box_w - 2 * margin)
++    span_y = max(1, h - box_h - 2 * margin)
++    # two coprime strides walk the whole area without a visible pattern
++    x = margin + (step * 397) % span_x
++    y = margin + (step * 211) % span_y
++    return x, y
+diff -ruN
+--- a/jellyfin_mpv_shim/kiosk_runtime.py	1969-12-31 19:00:00
++++ b/jellyfin_mpv_shim/kiosk_runtime.py	2026-10-16 23:15:06
+@@ -0,0 +1,184 @@
++"""TV kiosk runtime: every 5 s, read the player, ask KioskClock, act.
++
++Actions: a dark screensaver over a paused frame (mpv osd-overlay, ASS), stop
++playback after a long pause, and sign out (revoke the token on the server,
++forget the client, back to the code screen). While nobody is signed in it
++also redraws the browser, which is what moves the code and retries a server
++that was down.
++Spec: homelab docs/superpowers/specs/2026-10-05-pi-tv-claim-design.md.
++"""
++import logging
++import threading
++import time
++
++from . import kiosk
++from .conf import settings
++
++log = logging.getLogger("kiosk")
++
++SAVER_OVERLAY_ID = 4242     # IPC overlay ids are separate from scripts' ids
++SAVER_PERIOD_S = 30
++TICK_S = 5
++# A loaded video is polled every second, so the screensaver appears and clears
++# within one of the person pressing pause (review #3). With nothing loaded,
++# TICK_S is plenty: the only thing moving is the code block.
++FAST_TICK_S = 1.0
++# Signed in but not connected for this long (the token was revoked elsewhere,
++# or the server is gone): forget the login so the code screen comes back.
++LOST_S = 120
++REVOKE_TIMEOUT_S = 5
++RES_W, RES_H = 1920, 1080
++
++
++def revoke_in_background(address, token):
++    """POST /Sessions/Logout with that token, without holding anyone up: the
++    TV has already forgotten the login, and a server that is down must not
++    keep the previous user's library on screen (review I4)."""
++    def run():
++        try:
++            import requests
++            requests.post(address.rstrip("/") + "/Sessions/Logout",
++                          headers={"Authorization":
++                                   'MediaBrowser Token="%s"' % token},
++                          timeout=REVOKE_TIMEOUT_S)
++        except Exception:
++            log.warning("Sign-out could not reach the server; the TV has "
++                        "forgotten the login anyway")
++    threading.Thread(target=run, name="kiosk-revoke", daemon=True).start()
++
++
++def _ass_escape(text):
++    return str(text).replace("\\", "\\\\").replace("{", "(").replace("}", ")")
++
++
++def saver_ass(now, title):
++    """Full-screen black with one dim line that moves every 30 s."""
++    x, y = kiosk.drift_position(now, SAVER_PERIOD_S, RES_W, RES_H, 700, 60)
++    black = (r"{\an7\pos(0,0)\bord0\shad0\1c&H000000&\1a&H00&\p1}"
++             r"m 0 0 l %d 0 %d %d 0 %d{\p0}" % (RES_W, RES_W, RES_H, RES_H))
++    line = (r"{\an7\pos(%d,%d)\fs40\bord0\shad0\1c&H5A5A5A&}Paused · %s"
++            % (x, y, _ass_escape(title)))
++    return black + "\n" + line
++
++
++class KioskRuntime:
++    def __init__(self, player, clients, browser, clock, now=time.monotonic,
++                 revoke=revoke_in_background):
++        self.player, self.clients, self.browser = player, clients, browser
++        self.clock, self.now, self.revoke = clock, now, revoke
++        self._saver_on = False
++        self._was_signed_in = False
++        self._disconnected_since = None
++
++    def _signed_in(self):
++        # Credentials, not live clients: a login whose connection dropped is
++        # still a login (review C1).
++        return bool(self.clients.credentials)
++
++    def _overlay(self, data):
++        # Through the player's lock, not at libmpv: this runs on the kiosk
++        # thread (tests/test_tv_kiosk_lock.py keeps it that way).
++        self.player.kiosk_overlay(SAVER_OVERLAY_ID, kiosk.overlay_format(data),
++                                  data or "", RES_W, RES_H)
++
++    def _title(self):
++        try:
++            item = getattr(self.player.get_video(), "item", None) or {}
++            return item.get("Name") or ""
++        except Exception:
++            return ""
++
++    def _sign_out(self):
++        creds = list(self.clients.credentials)
++        # Forget first: remove_client silences the client's callbacks before
++        # stopping it, so the server dropping the websocket on logout cannot
++        # start a reconnect loop with the revoked token (review I3).
++        for cred in creds:
++            self.clients.remove_client(cred["uuid"])
++        for cred in creds:
++            if cred.get("address") and cred.get("AccessToken"):
++                try:
++                    self.revoke(cred["address"], cred["AccessToken"])
++                except Exception:
++                    log.warning("Could not start the sign-out request")
++        self.clock.reset()
++        self._was_signed_in = False
++        self._disconnected_since = None
++        # Posted, not called: this runs on the kiosk thread, and navigating
++        # from here mutates the nav stack under the renderer. reset=True so
++        # the person who just signed out cannot browse back into their
++        # library (review #1).
++        self.browser.post_ui(lambda: self.browser.show_login(reset=True))
++
++    @staticmethod
++    def _next_delay(has_video):
++        return FAST_TICK_S if has_video else TICK_S
++
++    def step(self):
++        """One look at the player. Returns the seconds until the next one."""
++        t = self.now()
++        try:
++            has_video = bool(self.player.has_video())
++            paused = has_video and bool(self.player.is_paused())
++        except Exception:
++            log.debug("player state unavailable", exc_info=True)
++            return TICK_S
++        signed_in = self._signed_in()
++        if signed_in and not self._was_signed_in:
++            self.clock.reset()          # the clock belongs to this claim
++            self._disconnected_since = None
++        self._was_signed_in = signed_in
++        if signed_in and not self.clients.clients:
++            if self._disconnected_since is None:
++                self._disconnected_since = t
++            elif t - self._disconnected_since >= LOST_S:
++                log.info("kiosk: login lost its connection; forgetting it")
++                self._sign_out()
++                return self._next_delay(has_video)
++        else:
++            self._disconnected_since = None
++        for action in self.clock.tick(t, has_video, paused):
++            log.info("kiosk: %s", action)
++            if action == "saver_on":
++                self._saver_on = True
++            elif action == "saver_off":
++                self._saver_on = False
++                self._overlay(None)
++            elif action == "stop":
++                self.player.stop()
++            elif action == "sign_out":
++                if signed_in:
++                    self._sign_out()
++                else:
++                    self.clock.reset()  # nobody to sign out: do not latch
++        if self._saver_on:
++            self._overlay(saver_ass(t, self._title()))
++        if not signed_in:
++            # Keeps the code screen up and its code alive, on the thread that
++            # owns navigation. post_ui invalidates, which is also what keeps
++            # the code block drifting.
++            self.browser.post_ui(self.browser.kiosk_ensure_login)
++        return self._next_delay(has_video)
++
++    def start(self):
++        def loop():
++            while True:
++                try:
++                    delay = self.step()
++                except Exception:
++                    log.warning("kiosk step failed", exc_info=True)
++                    delay = TICK_S
++                time.sleep(delay)
++        threading.Thread(target=loop, name="kiosk", daemon=True).start()
++
++
++def start_if_enabled(browser):
++    if not kiosk.enabled():
++        return None
++    from .clients import clientManager
++    from .player import playerManager
++    rt = KioskRuntime(playerManager, clientManager, browser, kiosk.KioskClock(
++        settings.kiosk_idle_minutes * 60, settings.kiosk_pause_minutes * 60,
++        settings.kiosk_screensaver_minutes * 60))
++    rt.start()
++    return rt
+diff -ruN
+--- a/jellyfin_mpv_shim/mpv_shim.py	2026-09-07 17:35:25
++++ b/jellyfin_mpv_shim/mpv_shim.py	2026-10-16 23:15:06
+@@ -322,6 +322,10 @@
+     user_interface.start()
+     single.on_activate = getattr(user_interface, "activate", lambda: None)
+     user_interface.login_servers()
++    # TV kiosk (homelab pi-client/shim/kiosk.patch): screensaver, stop
++    # after a long pause, sign out after idle. No-op unless kiosk_server set.
++    from .kiosk_runtime import start_if_enabled
++    start_if_enabled(getattr(user_interface, "_browser", None) or user_interface)
+ 
+     if not load_success:
+         log.error("Your configuration file is not valid JSON! It has been ignored!")
+diff -ruN
+--- a/jellyfin_mpv_shim/mpvtk_browser/app.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/mpvtk_browser/app.py	2026-10-16 23:15:06
+@@ -189,6 +189,12 @@
+         self._apply_theme(getattr(_settings, "theme", "default"))
+         self.app = app            # mpvtk.MpvtkApp (attached or spawned)
+         self.source = source
++        # Work other threads have asked the render thread to do, drained at
++        # the top of build() (AuthMixin.post_ui / _kiosk_drain). The kiosk
++        # runtime ticks on its own thread and may not navigate directly.
++        self._ui_pending = []
++        # TV kiosk: when a fresh Quick Connect code is due. None -> ask now.
++        self._kiosk_retry_at = None
+         # Settings accessor (settings_schema/get_settings/set_setting). None ->
+         # the real in-process config module; tests inject a fake.
+         self._config_obj = config
+@@ -2858,6 +2864,10 @@
+     def build(self, size):
+         w, h = size
+         self._size = size
++        # Other threads' work first, on this thread: it may navigate, and a
++        # route change has to be in place before anything below reads
++        # self.route.
++        self._kiosk_drain()
+         # One synchronous read per frame: the renderer's live scroll offsets,
+         # which virtualization windows against (see _offset). The route goes
+         # with it for the offsets parked on it — on the frame a screen comes
+diff -ruN
+--- a/jellyfin_mpv_shim/mpvtk_browser/auth.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/mpvtk_browser/auth.py	2026-10-16 23:15:06
+@@ -11,7 +11,10 @@
+ """
+ 
+ import logging
++import time
+ 
++from .. import kiosk
++from ..conf import settings
+ from ..i18n import _
+ from ..mpvtk.widgets import (
+     Box,
+@@ -215,20 +218,87 @@
+ 
+     # --------------------------------------------------------------- login
+ 
+-    def show_login(self):
++    def show_login(self, reset=False):
+         """Show the add-server / login screen.
+ 
+-        Only resets the nav stack when there is nowhere to go back *to*: with
+-        servers already connected this is "add another", and cancelling has
+-        to return you to the library rather than trapping you on the form.
++        Only resets the nav stack when there is nowhere to go back *to*, or
++        when asked: with servers already connected this is "add another", and
++        cancelling has to return you to the library rather than trapping you
++        on the form. The TV kiosk asks for the reset, because the person who
++        has just signed out must not be able to browse back into their
++        library.
+         """
+         route = {"kind": "login", "title": _("Add Server")}
+-        if self.server is None:
+-            self.navigate(route, reset=True)
+-        else:
+-            self.navigate(route)
++        self.navigate(route, reset=reset or self.server is None)
++        if kiosk.enabled():
++            self._kiosk_start(route)
+ 
++    # ------------------------------------------------------------- TV kiosk
++    #
++    # Idle, the TV shows a Quick Connect code and nothing else. The state of
++    # that — when to ask for a fresh code, and what other threads want the
++    # render thread to do — lives on the browser rather than on the route
++    # dict: a route is rebuilt by every navigation, and a deadline parked on
++    # one was lost the moment anything else came up (review #2).
++    # Spec: docs/superpowers/specs/2026-10-05-pi-tv-claim-design.md.
++
++    def post_ui(self, fn):
++        """Ask the render thread to run `fn`.
++
++        The kiosk runtime ticks on its own thread, and navigating from there
++        mutates the nav stack and bumps the epoch under the renderer's feet
++        (review #1). MpvtkBrowser.build drains, once per frame. Asking twice
++        for the same work before it has run is asking once: the queue must
++        not grow while the app is not painting.
++        """
++        pending = getattr(self, "_ui_pending", None)
++        if pending is None:
++            pending = self._ui_pending = []
++        if fn not in pending:
++            pending.append(fn)
++        self.invalidate()
++
++    def _kiosk_drain(self):
++        """Run the posted work. Called once per frame, on the render thread.
++        Empty and free whenever nothing uses it."""
++        pending = getattr(self, "_ui_pending", None)
++        while pending:
++            pending.pop(0)()
++
++    def _kiosk_start(self, route):
++        """TV kiosk: ask the home server for a code, with no input needed.
++
++        Honours a pending backoff, so coming back to the code screen cannot
++        hammer a server that was down a moment ago.
++        """
++        now = time.monotonic()
++        if self._kiosk_retry_at is not None and now < self._kiosk_retry_at:
++            return
++        self._kiosk_retry_at = None
++        route["_kiosk_started"] = now
++        self._login["server"] = settings.kiosk_server
++        self._start_quick_connect(route)
++
++    def kiosk_ensure_login(self):
++        """Idle with nobody signed in: the code screen, and a live code on it.
++
++        Reached through post_ui, so it runs on the render thread — it
++        navigates. Called every frame, which is what makes the renewal
++        independent of which route happens to be up (review #2), and what puts
++        the code screen back if something else took it (review #5).
++        """
++        if not kiosk.enabled():
++            return
++        if (self.route or {}).get("kind") != "login":
++            self.show_login(reset=True)
++            return
++        if (self._kiosk_retry_at is not None
++                and time.monotonic() >= self._kiosk_retry_at):
++            self._kiosk_start(self.route)
++
+     def _render_login(self, route, size):
++        if kiosk.enabled():
++            return self._kiosk_code_view(route, size)
+         def field(fid, ph, key, mask=False):
+             return Row([
+                 Text(ph, w=140, size="normal", color=theme.SUBTLE_FG),
+@@ -318,6 +388,39 @@
+                     Spacer()],
+                    flex=1, direction="column", align="stretch", gap=10)
+ 
++    # TV kiosk: grey on black, never full white, and the block moves every
++    # 60 s so a code nobody claims cannot burn into the screen.
++    KIOSK_FG = "8a8a8a"
++    KIOSK_BOX = (760, 300)
++
++    # Deliberately not named `_render_<kind>`: it is not a route renderer, it
++    # is what the login renderer delegates to in kiosk mode, and upstream's
++    # tests/test_mpvtk_browser_mixins.py (rightly) calls a `_render_*` that no
++    # route reaches dead code.
++    def _kiosk_code_view(self, route, size):
++        # Rendering starts nothing: whether a code is due is the idle tick's
++        # decision (kiosk_ensure_login).
++        code = (route.get("_qc") or {}).get("code")
++        bw, bh = self.KIOSK_BOX
++        w, h = size
++        x, y = kiosk.drift_position(time.time(), 60, w, h, bw, bh)
++        if code:
++            lines = [
++                Text(code, size=96, bold=True, color=self.KIOSK_FG,
++                     align="center", w=bw),
++                Text(_("Open Jellyfin on your phone → Quick Connect → "
++                       "enter this code"), size="normal",
++                     color=self.KIOSK_FG, align="center", wrap=True, w=bw),
++            ]
++        else:
++            lines = [Text(_("Waiting for the server…"), size="large",
++                          color=self.KIOSK_FG, align="center", w=bw)]
++        card = Column(lines, w=bw, h=bh, gap=18, align="center")
++        return Box([Spacer(h=y),
++                    Row([Spacer(w=x), card, Spacer()]),
++                    Spacer()],
++                   flex=1, direction="column", align="stretch", bg="000000")
++
+     def _use_known_server(self, address):
+         self._login["server"] = address
+         self.invalidate()
+@@ -350,9 +453,18 @@
+                 self.invalidate()
+ 
+         def work():
+-            return self.controller.quick_connect(
+-                server, on_code,
+-                lambda: (route.get("_qc") or {}).get("cancelled", True))
++            if not kiosk.enabled():
++                return self.controller.quick_connect(
++                    server, on_code,
++                    lambda: (route.get("_qc") or {}).get("cancelled", True))
++            try:
++                return self.controller.quick_connect(
++                    server, on_code,
++                    lambda: (route.get("_qc") or {}).get("cancelled", True))
++            except Exception:
++                # None, not False: the server could not be asked at all.
++                log.warning("Quick Connect request failed", exc_info=True)
++                return None
+ 
+         def done(ok):
+             if (route.get("_qc") or {}).get("cancelled"):
+@@ -361,8 +473,25 @@
+             if ok:
+                 self._login_error = None
+                 self._after_login(before)
+-            else:
+-                self._login_error = _("Quick Connect was not approved.")
++                return
++            if kiosk.enabled():
++                # TV kiosk: an expired code is replaced at once; a server
++                # that could not be reached is asked again after a pause.
++                # The gateway turns every error into False, so a wait that
++                # ended well before the 300 s window is a failure, not an
++                # expired code: back off instead of hammering a dead server.
++                started = route.get("_kiosk_started", time.monotonic())
++                ended_early = (time.monotonic() - started
++                               < kiosk.QUICK_CONNECT_FULL_WAIT_S)
++                delay = kiosk.CodeRetry().next_delay(
++                    failed=ok is None or ended_early)
++                if delay:
++                    self._kiosk_retry_at = time.monotonic() + delay
++                    self.invalidate()
++                else:
++                    self._kiosk_start(route)
++                return
++            self._login_error = _("Quick Connect was not approved.")
+         self.run_async(work, done, ep)
+ 
+     def _cancel_quick_connect(self, route):
+diff -ruN
+--- a/jellyfin_mpv_shim/player.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/player.py	2026-10-16 23:15:06
+@@ -3665,6 +3665,19 @@
+         return False
+ 
+     @synchronous("_lock")
++    def kiosk_overlay(self, overlay_id: int, fmt: str, data: str, w: int,
++                      h: int):
++        """Send the TV kiosk's screensaver overlay to mpv.
++
++        The kiosk runtime ticks on its own thread, so this goes through the
++        same lock as every other player command rather than reaching for
++        libmpv itself. The format and the ASS payload are the caller's
++        (kiosk.overlay_format / kiosk_runtime.saver_ass); this is the door.
++        """
++        self._player.command("osd-overlay", overlay_id, fmt, data or "",
++                             w, h, 1000)
++
++    @synchronous("_lock")
+     def finished_callback(self, has_lock: bool, epoch: Optional[int] = None):
+         # Queued for an earlier playback? A new file has started since this
+         # task was enqueued; acting now would finish the wrong video. The
+diff -ruN
+--- a/jellyfin_mpv_shim/users.py	2026-09-07 14:49:59
++++ b/jellyfin_mpv_shim/users.py	2026-10-16 23:15:06
+@@ -99,6 +99,9 @@
+         return []
+ 
+     def _load_legacy_cred_json(self):
++        from . import kiosk
++        if kiosk.enabled():
++            return []           # TV kiosk: an old login is not ours to adopt
+         location = conffile.get(APP_NAME, "cred.json")
+         if not os.path.exists(location):
+             return []
+@@ -164,7 +167,12 @@
+ 
+     def save(self):
+         with self._lock:
+-            payload = {"active": self.active_id, "users": self.users}
++            from . import kiosk
++            users = self.users
++            if kiosk.enabled():
++                # TV kiosk: a login never touches disk (homelab spec R1).
++                users = [dict(u, credentials=[]) for u in users]
++            payload = {"active": self.active_id, "users": users}
+             path = self._path()
+             # Write-temp-then-rename: users.json holds every user's server
+             # tokens, and save() is reachable from several threads (the UI
+@@ -304,6 +312,9 @@
+         Used when a login finishes after the initiating user was switched
+         away: the server must land under the user who added it, not whoever
+         is active by then. Returns whether the user still exists."""
++        from . import kiosk
++        if kiosk.enabled():
++            return True         # TV kiosk: a login is never filed away
+         with self._lock:
+             u = self.get(user_id)
+             if u is None:
+diff -ruN
+--- a/jellyfin_mpv_shim/utils.py	2026-09-07 18:01:07
++++ b/jellyfin_mpv_shim/utils.py	2026-10-16 23:16:02
+@@ -381,23 +381,30 @@
+         )
+ 
+     if settings.transcode_4k:
+-        profile["CodecProfiles"].append(
+-            {
+-                "Type": "Video",
+-                "Conditions": [
+-                    {
+-                        "Condition": "LessThanEqual",
+-                        "Property": "Width",
+-                        "Value": "1920",
+-                    },
+-                    {
+-                        "Condition": "LessThanEqual",
+-                        "Property": "Height",
+-                        "Value": "1080",
+-                    },
+-                ],
+-            }
+-        )
++        cap = {
++            "Type": "Video",
++            "Conditions": [
++                {
++                    "Condition": "LessThanEqual",
++                    "Property": "Width",
++                    "Value": "1920",
++                },
++                {
++                    "Condition": "LessThanEqual",
++                    "Property": "Height",
++                    "Value": "1080",
++                },
++            ],
++        }
++        if settings.transcode_4k_hdr_only:
++            cap["ApplyConditions"] = [
++                {
++                    "Condition": "NotEquals",
++                    "Property": "VideoRangeType",
++                    "Value": "SDR",
++                }
++            ]
++        profile["CodecProfiles"].append(cap)
+ 
+     if settings.always_transcode or force_transcode:
+         profile["DirectPlayProfiles"] = []
+diff -ruN
+--- a/tests/test_tv_kiosk.py	1969-12-31 19:00:00
++++ b/tests/test_tv_kiosk.py	2026-10-16 23:15:06
+@@ -0,0 +1,117 @@
++"""The homelab TV kiosk's pure decisions (pi-client/shim/kiosk.patch)."""
++if __name__ == "__main__":
++    import os
++    import sys
++    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++import unittest
++
++from jellyfin_mpv_shim import constants, kiosk
++from jellyfin_mpv_shim.conf import settings
++
++M = 60.0
++
++
++def clock():
++    return kiosk.KioskClock(idle_s=10 * M, pause_s=30 * M, saver_s=3 * M)
++
++
++class TestMarker(unittest.TestCase):
++    def test_marker_and_defaults(self):
++        self.assertEqual(constants.KIOSK_PATCH, 1)
++        self.assertEqual(constants.CLIENT_VERSION, "3.0.0+kiosk.1")
++        self.assertEqual(settings.kiosk_server, "")
++        self.assertEqual(settings.kiosk_idle_minutes, 10)
++        self.assertEqual(settings.kiosk_pause_minutes, 30)
++        self.assertEqual(settings.kiosk_screensaver_minutes, 3)
++        self.assertFalse(kiosk.enabled())
++
++
++class TestKioskClock(unittest.TestCase):
++    def test_playing_never_acts(self):
++        c = clock()
++        for t in range(0, 7200, 5):
++            self.assertEqual(c.tick(t, has_video=True, paused=False), [])
++
++    def test_sign_out_ten_minutes_after_stop(self):
++        c = clock()
++        c.tick(0, True, False)
++        self.assertEqual(c.tick(1, False, False), [])
++        self.assertEqual(c.tick(1 + 10 * M - 1, False, False), [])
++        self.assertEqual(c.tick(1 + 10 * M, False, False), ["sign_out"])
++        # once only
++        self.assertEqual(c.tick(1 + 11 * M, False, False), [])
++
++    def test_gap_between_episodes_does_not_sign_out(self):
++        c = clock()
++        c.tick(0, False, False)            # idle clock starts
++        c.tick(9 * M, True, False)         # next episode starts
++        c.tick(9 * M + 30, False, False)   # a short gap between items
++        self.assertEqual(c.tick(9 * M + 30 + 10 * M - 1, False, False), [])
++
++    def test_screensaver_at_three_minutes_paused(self):
++        c = clock()
++        c.tick(0, True, True)
++        self.assertEqual(c.tick(3 * M - 1, True, True), [])
++        self.assertEqual(c.tick(3 * M, True, True), ["saver_on"])
++        self.assertEqual(c.tick(3 * M + 5, True, True), [])
++
++    def test_unpause_removes_screensaver(self):
++        c = clock()
++        c.tick(0, True, True)
++        c.tick(3 * M, True, True)
++        self.assertEqual(c.tick(3 * M + 5, True, False), ["saver_off"])
++
++    def test_unpause_resets_pause_clock(self):
++        c = clock()
++        c.tick(0, True, True)
++        c.tick(29 * M, True, True)
++        c.tick(29 * M + 1, True, False)    # resumed at minute 29
++        c.tick(29 * M + 2, True, True)     # paused again
++        self.assertNotIn("stop", c.tick(29 * M + 2 + 29 * M, True, True))
++
++    def test_thirty_minutes_paused_stops_then_signs_out(self):
++        c = clock()
++        c.tick(0, True, True)
++        c.tick(3 * M, True, True)
++        self.assertEqual(c.tick(30 * M, True, True), ["saver_off", "stop"])
++        self.assertEqual(c.tick(30 * M + 5, False, False), [])
++        self.assertEqual(c.tick(30 * M + 5 + 10 * M, False, False), ["sign_out"])
++
++    def test_reset_after_sign_out(self):
++        c = clock()
++        c.tick(0, False, False)
++        c.tick(10 * M, False, False)
++        c.reset()
++        self.assertEqual(c.tick(10 * M + 1, False, False), [])
++
++
++class TestCodeRetry(unittest.TestCase):
++    def test_server_down_backs_off(self):
++        r = kiosk.CodeRetry(base_s=30)
++        self.assertEqual(r.next_delay(failed=True), 30)
++        self.assertEqual(r.next_delay(failed=False), 0)
++
++
++class TestOverlayFormat(unittest.TestCase):
++    def test_a_draw_is_ass_and_a_clear_is_none(self):
++        self.assertEqual(kiosk.overlay_format("{\\an7}x"), "ass-events")
++        self.assertEqual(kiosk.overlay_format(""), "none")
++        self.assertEqual(kiosk.overlay_format(None), "none")
++
++
++class TestDrift(unittest.TestCase):
++    def test_moves_once_per_period_and_stays_on_screen(self):
++        a = kiosk.drift_position(0, 60, 1920, 1080, 600, 300)
++        b = kiosk.drift_position(59, 60, 1920, 1080, 600, 300)
++        c = kiosk.drift_position(60, 60, 1920, 1080, 600, 300)
++        self.assertEqual(a, b)
++        self.assertNotEqual(a, c)
++        for t in range(0, 6000, 60):
++            x, y = kiosk.drift_position(t, 60, 1920, 1080, 600, 300)
++            self.assertTrue(40 <= x <= 1920 - 600 - 40)
++            self.assertTrue(40 <= y <= 1080 - 300 - 40)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN
+--- a/tests/test_tv_kiosk_lock.py	1969-12-31 19:00:00
++++ b/tests/test_tv_kiosk_lock.py	2026-10-16 23:15:06
+@@ -0,0 +1,76 @@
++"""The kiosk screensaver reaches mpv through the player's lock, not around it.
++
++The kiosk runtime runs on its own thread, so an overlay command sent straight
++at libmpv races the action thread's play/stop. `PlayerManager.kiosk_overlay`
++is that locked door, and the runtime must go through it.
++
++Checked on the source, not by importing: `jellyfin_mpv_shim.player` builds an
++mpv at import time, and this build sandbox has no mpv. Upstream reached the
++same conclusion for the same bug class in tests/test_player_locking.py — no
++behavioural test can see a decorator that quietly migrated off its `def`.
++Read through `ast`, so a commented-out decorator cannot pass.
++"""
++if __name__ == "__main__":
++    import os
++    import sys
++
++    sys.path.insert(0, os.path.dirname(
++        os.path.dirname(os.path.abspath(__file__))))
++
++import ast
++import os
++import unittest
++
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++PKG = os.path.join(HERE, "jellyfin_mpv_shim")
++
++
++def parse(*parts):
++    with open(os.path.join(PKG, *parts), encoding="utf-8") as f:
++        return ast.parse(f.read())
++
++
++def method_decorators(tree, class_name, method):
++    """The decorator nodes on `class_name.method`, or None if there is no
++    such method."""
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ClassDef) and node.name == class_name:
++            for item in node.body:
++                if (isinstance(item, ast.FunctionDef)
++                        and item.name == method):
++                    return item.decorator_list
++    return None
++
++
++def calls_synchronous_lock(decorator):
++    """`synchronous("_lock")`, structurally — ast.unparse would quote it with
++    single quotes and turn this into a formatting test."""
++    return (isinstance(decorator, ast.Call)
++            and isinstance(decorator.func, ast.Name)
++            and decorator.func.id == "synchronous"
++            and [ast.literal_eval(a) for a in decorator.args] == ["_lock"])
++
++
++class KioskOverlayIsLockedTest(unittest.TestCase):
++
++    def test_the_player_offers_a_locked_way_to_draw_it(self):
++        decorators = method_decorators(parse("player.py"), "PlayerManager",
++                                       "kiosk_overlay")
++        self.assertIsNotNone(decorators,
++                             "PlayerManager.kiosk_overlay is missing")
++        self.assertTrue(any(calls_synchronous_lock(d) for d in decorators),
++                        "kiosk_overlay lost its @synchronous('_lock')")
++
++    def test_the_runtime_never_touches_the_mpv_handle_itself(self):
++        tree = parse("kiosk_runtime.py")
++        reached = {node.attr for node in ast.walk(tree)
++                   if isinstance(node, ast.Attribute)}
++        self.assertNotIn("_player", reached,
++                         "the kiosk runtime holds an mpv handle again; it "
++                         "must go through player.kiosk_overlay")
++        self.assertIn("kiosk_overlay", reached,
++                      "the kiosk runtime no longer draws the screensaver")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN
+--- a/tests/test_tv_kiosk_login.py	1969-12-31 19:00:00
++++ b/tests/test_tv_kiosk_login.py	2026-10-16 23:15:06
+@@ -0,0 +1,334 @@
++"""The homelab TV kiosk's login handling (pi-client/shim/kiosk.patch)."""
++if __name__ == "__main__":
++    import os
++    import sys
++    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++import unittest
++from unittest import mock
++
++from jellyfin_mpv_shim.clients import ClientManager
++from jellyfin_mpv_shim.conf import settings
++
++TV = "http://tv.example:8096"
++
++
++class KioskOn(unittest.TestCase):
++    def setUp(self):
++        p = mock.patch.object(settings, "kiosk_server", TV)
++        p.start()
++        self.addCleanup(p.stop)
++
++
++class TestNoStoredLogin(KioskOn):
++    def test_save_writes_nothing(self):
++        cm = ClientManager()
++        cm.credentials = [{"uuid": "u", "AccessToken": "secret"}]
++        with mock.patch("jellyfin_mpv_shim.clients.userManager") as um:
++            cm.save_credentials()
++        um.set_active_credentials.assert_not_called()
++
++    def test_load_starts_empty(self):
++        cm = ClientManager()
++        with mock.patch("jellyfin_mpv_shim.clients.userManager") as um:
++            um.credentials_for_active.return_value = [{"uuid": "u", "AccessToken": "old"}]
++            cm.load_credentials()
++        self.assertEqual(cm.credentials, [])
++
++    def test_off_saves_as_upstream(self):
++        with mock.patch.object(settings, "kiosk_server", ""):
++            cm = ClientManager()
++            cm.credentials = []
++            with mock.patch("jellyfin_mpv_shim.clients.userManager") as um:
++                cm.save_credentials()
++            um.set_active_credentials.assert_called_once()
++
++    def test_off_loads_as_upstream(self):
++        with mock.patch.object(settings, "kiosk_server", ""):
++            cm = ClientManager()
++            with mock.patch("jellyfin_mpv_shim.clients.userManager") as um:
++                um.credentials_for_active.return_value = [{"uuid": "u"}]
++                cm.load_credentials()
++            self.assertEqual(cm.credentials, [{"uuid": "u"}])
++
++
++from jellyfin_mpv_shim.mpvtk_browser.auth import AuthMixin
++
++
++class FakeBrowser(AuthMixin):
++    """Just enough of the browser for the login code paths."""
++    def __init__(self):
++        self._login = {"server": "", "user": "", "pass": ""}
++        self._login_error = None
++        self._epoch = 0
++        self.nav_stack = []
++        self.server = None
++        self.controller = mock.Mock()
++        self.invalidated = 0
++        self.ran = []
++        # What MpvtkBrowser.__init__ sets for the kiosk section of AuthMixin.
++        self._kiosk_retry_at = None
++        self._ui_pending = []
++
++    def invalidate(self):
++        self.invalidated += 1
++
++    def navigate(self, route, reset=False, force=False):
++        # reset is what clears the screens of whoever was on the TV last.
++        self.nav_stack = [route] if reset else self.nav_stack + [route]
++
++    @property
++    def route(self):
++        return self.nav_stack[-1] if self.nav_stack else None
++
++    def run_async(self, work, done, ep):
++        self.ran.append((work, done))
++
++    def _known_server_uuids(self):
++        return set()
++
++    def _after_login(self, before=None):
++        self.after_login = True
++
++
++class TestCodeScreen(KioskOn):
++    def test_starts_quick_connect_with_no_input(self):
++        b = FakeBrowser()
++        b.show_login()
++        route = b.nav_stack[0]
++        self.assertIn("_qc", route)
++        work, _ = b.ran[0]
++        work()
++        self.assertEqual(b.controller.quick_connect.call_args[0][0], TV)
++
++    def test_expired_code_restarts(self):
++        b = FakeBrowser()
++        with mock.patch("jellyfin_mpv_shim.mpvtk_browser.auth.time") as t:
++            t.monotonic.return_value = 0.0
++            b.show_login()
++            route = b.nav_stack[0]
++            _, done = b.ran[0]
++            t.monotonic.return_value = 300.0
++            done(False)                     # timed out, not approved
++        self.assertEqual(len(b.ran), 2)     # a new request at once
++        self.assertIn("_qc", route)
++
++    def test_server_error_waits_before_retrying(self):
++        b = FakeBrowser()
++        b.controller.quick_connect.side_effect = OSError("server down")
++        b.show_login()
++        work, done = b.ran[0]
++        done(work())                    # the request itself failed
++        self.assertEqual(len(b.ran), 1)  # not retried yet
++        self.assertIsNotNone(b._kiosk_retry_at)
++
++    def test_approved_code_logs_in(self):
++        b = FakeBrowser()
++        b.show_login()
++        _, done = b.ran[0]
++        done(True)
++        self.assertTrue(getattr(b, "after_login", False))
++
++    def test_off_does_not_start_by_itself(self):
++        with mock.patch.object(settings, "kiosk_server", ""):
++            b = FakeBrowser()
++            b.show_login()
++            self.assertEqual(b.ran, [])
++
++
++def texts(node):
++    """Every Text string in a widget tree."""
++    out = []
++    if hasattr(node, "text"):
++        out.append(node.text)
++    for child in getattr(node, "children", None) or []:
++        out += texts(child)
++    return out
++
++
++class TestCodeScreenView(KioskOn):
++    def test_shows_the_code_in_grey_on_black(self):
++        b = FakeBrowser()
++        route = {"kind": "login", "_qc": {"code": "123456"}}
++        view = b._render_login(route, (1920, 1080))
++        self.assertIn("123456", texts(view))
++        self.assertEqual(view.bg, "000000")
++
++    def test_waiting_for_the_server(self):
++        b = FakeBrowser()
++        route = {"kind": "login"}       # asked, no code back yet
++        self.assertIn("Waiting for the server…", texts(b._render_login(route, (1920, 1080))))
++        self.assertEqual(b.ran, [])
++
++    def test_rendering_does_not_start_requests(self):
++        """Review #2: renewal is the idle tick's job, so a repaint can never
++        be what fires a request — and cannot stop being what fires one."""
++        b = FakeBrowser()
++        b._kiosk_retry_at = 0.0
++        b._render_login({"kind": "login"}, (1920, 1080))
++        self.assertEqual(b.ran, [])
++
++
++class TestPostedUiWork(KioskOn):
++    """Review #1: the kiosk runtime ticks on its own thread, so anything that
++    navigates is posted and runs on the render thread instead."""
++
++    def test_it_runs_on_the_drain_and_not_before(self):
++        b = FakeBrowser()
++        ran = []
++        b.post_ui(lambda: ran.append(1))
++        self.assertEqual(ran, [], "not on the posting thread")
++        b._kiosk_drain()
++        self.assertEqual(ran, [1])
++
++    def test_the_queue_does_not_pile_up(self):
++        b = FakeBrowser()
++        ran = []
++
++        def once():
++            ran.append(1)
++
++        for _ in range(5):
++            b.post_ui(once)
++        b._kiosk_drain()
++        self.assertEqual(ran, [1], "the same request is one piece of work")
++
++    def test_the_code_screen_clears_the_previous_persons_screens(self):
++        b = FakeBrowser()
++        b.server = "uuid"               # there is somewhere to go back to
++        b.nav_stack = [{"kind": "home"}]
++        b.show_login(reset=True)
++        self.assertEqual([r["kind"] for r in b.nav_stack], ["login"])
++
++    def test_an_ordinary_show_login_still_stacks(self):
++        b = FakeBrowser()
++        b.server = "uuid"
++        b.nav_stack = [{"kind": "home"}]
++        b.show_login()
++        self.assertEqual([r["kind"] for r in b.nav_stack],
++                         ["home", "login"], "'add another server' keeps "
++                         "somewhere to go back to")
++
++
++class TestKioskIdleTick(KioskOn):
++    """Review #2 and #5: every frame, while nobody is signed in, the code
++    screen is what is up and its code is live. Driven from the render thread
++    (see TestPostedUiWork), and independent of what route is showing."""
++
++    def test_it_puts_the_code_screen_back_when_something_else_is_up(self):
++        b = FakeBrowser()
++        b.nav_stack = [{"kind": "home"}]
++        b.kiosk_ensure_login()
++        self.assertEqual(b.nav_stack[-1]["kind"], "login")
++        self.assertEqual(len(b.ran), 1, "and asks for a code")
++
++    def test_it_leaves_the_code_screen_alone(self):
++        b = FakeBrowser()
++        b.show_login()
++        n = len(b.ran)
++        b.kiosk_ensure_login()
++        self.assertEqual(len(b.ran), n)
++
++    def test_coming_back_during_a_backoff_does_not_hammer_the_server(self):
++        b = FakeBrowser()
++        b.controller.quick_connect.side_effect = OSError("server down")
++        with mock.patch("jellyfin_mpv_shim.mpvtk_browser.auth.time") as t:
++            t.monotonic.return_value = 0.0
++            b.show_login()
++            work, done = b.ran[0]
++            done(work())                # it failed: back off
++            n = len(b.ran)
++            t.monotonic.return_value = 5.0
++            b.nav_stack = [{"kind": "home"}]     # something navigated away
++            b.kiosk_ensure_login()
++            self.assertEqual(len(b.ran), n, "the backoff is still running")
++            t.monotonic.return_value = 31.0
++            b.kiosk_ensure_login()
++        self.assertEqual(len(b.ran), n + 1)
++
++    def test_off_leaves_whatever_is_up_alone(self):
++        with mock.patch.object(settings, "kiosk_server", ""):
++            b = FakeBrowser()
++            b.nav_stack = [{"kind": "home"}]
++            b.kiosk_ensure_login()
++            self.assertEqual(b.nav_stack[-1]["kind"], "home")
++            self.assertEqual(b.ran, [])
++
++
++class TestServerDownWithRealGateway(KioskOn):
++    """The real gateway swallows errors and returns False at once (review C2)."""
++    def test_instant_failure_backs_off(self):
++        from jellyfin_mpv_shim.mpvtk_browser.gateway import PlayerGateway
++        b = FakeBrowser()
++        b.controller = PlayerGateway()
++        with mock.patch("jellyfin_mpv_shim.mpvtk_browser.gateway.servers.deps") as deps:
++            deps.clientManager.login_with_quick_connect.side_effect = OSError("down")
++            b.show_login()
++            route = b.nav_stack[0]
++            work, done = b.ran[0]
++            done(work())
++        self.assertEqual(len(b.ran), 1)                 # not asked again at once
++        self.assertIsNotNone(b._kiosk_retry_at)
++
++    def test_full_wait_expiry_renews_at_once(self):
++        b = FakeBrowser()
++        with mock.patch("jellyfin_mpv_shim.mpvtk_browser.auth.time") as t:
++            t.monotonic.return_value = 1000.0
++            b.show_login()
++            route = b.nav_stack[0]
++            _, done = b.ran[0]
++            t.monotonic.return_value = 1300.0           # the 300 s window ran out
++            done(False)
++        self.assertEqual(len(b.ran), 2)
++        self.assertIsNone(b._kiosk_retry_at)
++
++
++import json as _json
++import os as _os
++import shutil as _shutil
++import tempfile as _tempfile
++
++from jellyfin_mpv_shim.users import UserManager
++
++
++class TestUserStoreHoldsNoToken(KioskOn):
++    """Review I7: no path writes a token to users.json in kiosk mode."""
++
++    def setUp(self):
++        super().setUp()
++        self.tmp = _tempfile.mkdtemp()
++        self.addCleanup(_shutil.rmtree, self.tmp, ignore_errors=True)
++        p = mock.patch("jellyfin_mpv_shim.users.conffile.get",
++                       side_effect=lambda app, f, create=False: _os.path.join(self.tmp, f))
++        p.start()
++        self.addCleanup(p.stop)
++
++    def on_disk(self):
++        with open(_os.path.join(self.tmp, "users.json")) as f:
++            return _json.dumps(_json.load(f))
++
++    def test_legacy_cred_json_is_not_migrated(self):
++        with open(_os.path.join(self.tmp, "cred.json"), "w") as f:
++            _json.dump({"Servers": [{"address": "http://s", "AccessToken": "old"}]}, f)
++        um = UserManager()
++        um.load()
++        um.save()
++        self.assertNotIn("AccessToken", self.on_disk())
++        self.assertEqual(um.credentials_for_active(), [])
++
++    def test_save_strips_credentials(self):
++        um = UserManager()
++        um.load()
++        um.active_user["credentials"].append({"address": "http://s", "AccessToken": "t"})
++        um.save()
++        self.assertNotIn("AccessToken", self.on_disk())
++
++    def test_late_login_is_not_filed(self):
++        um = UserManager()
++        um.load()
++        um.append_credentials_for(um.active_id, {"address": "http://s", "AccessToken": "t"})
++        self.assertNotIn("AccessToken", self.on_disk())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN
+--- a/tests/test_tv_kiosk_profile.py	1969-12-31 19:00:00
++++ b/tests/test_tv_kiosk_profile.py	2026-10-16 23:15:38
+@@ -0,0 +1,55 @@
++"""The TV's device profile: a 4K cap that only binds HDR (kiosk.patch).
++
++The Pi 4 decodes 4K HEVC and scales it to the 1080p panel itself, so a 4K SDR
++source plays direct. An HDR source is transcoded anyway (tone-mapped for the
++SDR panel), and node-1 only tone-maps in real time at 1080p, so the cap stays
++for that transcode.
++"""
++if __name__ == "__main__":
++    import os
++    import sys
++    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++import unittest
++
++from jellyfin_mpv_shim.conf import settings
++from jellyfin_mpv_shim.utils import get_profile
++
++HDR_ONLY = [{"Condition": "NotEquals", "Property": "VideoRangeType", "Value": "SDR"}]
++
++
++def size_caps(profile):
++    return [
++        p
++        for p in profile["CodecProfiles"]
++        if any(c["Property"] == "Width" and c["Value"] == "1920" for c in p["Conditions"])
++    ]
++
++
++class TestHdrOnly4kCap(unittest.TestCase):
++    def setUp(self):
++        self.saved = (settings.transcode_4k, settings.transcode_4k_hdr_only)
++
++    def tearDown(self):
++        settings.transcode_4k, settings.transcode_4k_hdr_only = self.saved
++
++    def test_off_by_default(self):
++        self.assertFalse(settings.transcode_4k_hdr_only)
++
++    def test_upstream_cap_binds_every_source(self):
++        settings.transcode_4k, settings.transcode_4k_hdr_only = True, False
++        (cap,) = size_caps(get_profile())
++        self.assertNotIn("ApplyConditions", cap)
++
++    def test_hdr_only_cap_binds_only_non_sdr(self):
++        settings.transcode_4k, settings.transcode_4k_hdr_only = True, True
++        (cap,) = size_caps(get_profile())
++        self.assertEqual(cap["ApplyConditions"], HDR_ONLY)
++
++    def test_hdr_only_needs_transcode_4k(self):
++        settings.transcode_4k, settings.transcode_4k_hdr_only = False, True
++        self.assertEqual(size_caps(get_profile()), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN
+--- a/tests/test_tv_kiosk_runtime.py	1969-12-31 19:00:00
++++ b/tests/test_tv_kiosk_runtime.py	2026-10-16 23:15:06
+@@ -0,0 +1,235 @@
++"""The homelab TV kiosk's runtime loop (pi-client/shim/kiosk.patch)."""
++if __name__ == "__main__":
++    import os
++    import sys
++    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++import unittest
++from unittest import mock
++
++from jellyfin_mpv_shim import kiosk
++from jellyfin_mpv_shim.kiosk_runtime import (KioskRuntime, SAVER_OVERLAY_ID,
++                                             FAST_TICK_S, TICK_S)
++
++M = 60.0
++
++
++class Rig:
++    def __init__(self, signed_in=True):
++        self.t = 0.0
++        self.calls = []
++        self.player = mock.Mock()
++        self.player.has_video.return_value = False
++        self.player.is_paused.return_value = False
++        self.player.get_video.return_value = mock.Mock(item={"Name": "1:00 P.M."})
++        self.client = mock.Mock()
++        self.clients = mock.Mock()
++        self.clients.credentials = []
++        self.clients.clients = {}
++        self.clients.remove_client.side_effect = self._remove
++        self.revoked = []
++        self.browser = mock.Mock()
++        self.posted = []
++        # post_ui is how anything that navigates gets to the render thread.
++        self.browser.post_ui.side_effect = self.posted.append
++        self.rt = KioskRuntime(self.player, self.clients, self.browser,
++                               kiosk.KioskClock(10 * M, 30 * M, 3 * M),
++                               now=lambda: self.t, revoke=self._revoke)
++        if signed_in:
++            self.claim()
++
++    def claim(self):
++        self.clients.credentials = [
++            {"uuid": "u1", "address": "http://s:8096", "AccessToken": "tok"}]
++        self.clients.clients = {"u1": self.client}
++
++    def drop_connection(self):
++        self.clients.clients = {}
++
++    def _remove(self, uuid):
++        self.calls.append("remove")
++        self.clients.credentials = [c for c in self.clients.credentials
++                                    if c["uuid"] != uuid]
++        self.clients.clients.pop(uuid, None)
++
++    def _revoke(self, address, token):
++        self.calls.append("revoke")
++        self.revoked.append((address, token))
++
++    def at(self, t, has_video, paused):
++        self.t = t
++        self.player.has_video.return_value = has_video
++        self.player.is_paused.return_value = paused
++        self.rt.step()
++
++    def last_overlay(self):
++        # Through player.kiosk_overlay, the locked door: the runtime never
++        # holds an mpv handle (tests/test_tv_kiosk_lock.py is the guard).
++        return self.player.kiosk_overlay.call_args[0]
++
++    def take_posted(self):
++        """Everything posted to the render thread since the last call, in
++        order. Cleared in place: the Mock's side_effect holds a bound append
++        to this very list."""
++        out = list(self.posted)
++        del self.posted[:]
++        return out
++
++    def assert_login_shown(self):
++        """Review #1: the sign-out posts its navigation; it does not navigate
++        from the kiosk thread. Run what was posted and see what it did."""
++        posted = self.take_posted()
++        self.browser.show_login.assert_not_called()
++        if not posted:
++            raise AssertionError("the sign-out posted no navigation")
++        for fn in posted:
++            fn()
++        self.browser.show_login.assert_called_once_with(reset=True)
++
++    def assert_no_login(self):
++        """Nobody signed out, so nothing put the login screen up."""
++        self.take_posted()
++        self.browser.show_login.assert_not_called()
++
++
++class TestRuntime(unittest.TestCase):
++    def test_screensaver_overlay_on_and_off(self):
++        r = Rig()
++        r.at(0, True, True)
++        r.player.kiosk_overlay.assert_not_called()
++        r.at(3 * M, True, True)
++        cmd = r.last_overlay()
++        self.assertEqual(cmd[0], SAVER_OVERLAY_ID)
++        self.assertEqual(cmd[1], "ass-events")
++        self.assertIn("1:00 P.M.", cmd[2])
++        r.at(3 * M + 5, True, False)
++        self.assertEqual(r.last_overlay()[1], "none")
++
++    def test_screensaver_line_moves(self):
++        r = Rig()
++        r.at(0, True, True)
++        r.at(3 * M, True, True)
++        first = r.last_overlay()[2]
++        r.at(3 * M + 31, True, True)
++        self.assertNotEqual(r.last_overlay()[2], first)
++
++    def test_stop_after_thirty_minutes_paused(self):
++        r = Rig()
++        r.at(0, True, True)
++        r.at(30 * M, True, True)
++        r.player.stop.assert_called_once()
++
++    def test_sign_out_revokes_and_returns_to_code(self):
++        r = Rig()
++        r.at(0, False, False)
++        r.at(10 * M, False, False)
++        self.assertEqual(r.revoked, [("http://s:8096", "tok")])
++        self.assertEqual(r.clients.credentials, [])
++        r.assert_login_shown()
++
++    def test_forgets_before_revoking(self):
++        # review I3: a live client must be silenced before the server
++        # revokes its token, or its websocket reconnects with a dead token
++        r = Rig()
++        r.at(0, False, False)
++        r.at(10 * M, False, False)
++        self.assertEqual(r.calls, ["remove", "revoke"])
++
++    def test_sign_out_survives_server_error(self):
++        r = Rig()
++        def boom(address, token):
++            raise OSError("server down")
++        r.rt.revoke = boom
++        r.at(0, False, False)
++        r.at(10 * M, False, False)
++        self.assertEqual(r.clients.credentials, [])
++        r.assert_login_shown()
++
++    def test_nobody_signed_in_is_left_alone(self):
++        r = Rig(signed_in=False)
++        r.at(0, False, False)
++        r.at(10 * M, False, False)
++        # The idle tick asks the render thread to keep the code screen up;
++        # post_ui invalidates too, and that repaint is what keeps the code
++        # block drifting while nobody is signed in.
++        self.assertTrue(r.posted, "the idle tick posted its keepalive")
++        r.assert_no_login()
++
++
++class TestClaimTiming(unittest.TestCase):
++    """Review C1: the idle clock belongs to the person who claimed the TV."""
++
++    def test_claim_at_minute_nine_is_not_cut_off(self):
++        r = Rig(signed_in=False)
++        r.at(0, False, False)
++        r.at(9 * M, False, False)
++        r.claim()
++        r.at(9 * M + 5, False, False)
++        r.at(10 * M, False, False)
++        r.assert_no_login()
++        r.at(9 * M + 5 + 10 * M, False, False)
++        r.assert_login_shown()
++
++    def test_claim_after_minute_ten_still_signs_out(self):
++        r = Rig(signed_in=False)
++        r.at(0, False, False)
++        r.at(11 * M, False, False)      # a sign-out with nobody to sign out
++        r.claim()
++        r.at(11 * M + 5, False, False)
++        r.at(11 * M + 5 + 10 * M, False, False)
++        r.assert_login_shown()
++
++    def test_connection_drop_still_signs_out_on_time(self):
++        r = Rig()
++        r.at(0, False, False)
++        r.drop_connection()
++        r.at(5 * M, False, False)
++        r.claim()                        # reconnected (same login)
++        r.at(5 * M + 5, False, False)
++        r.at(10 * M, False, False)
++        r.assert_login_shown()
++
++    def test_lost_connection_forgets_the_login(self):
++        # review I5: a token revoked elsewhere leaves credentials and no client
++        r = Rig()
++        r.at(0, True, False)
++        r.drop_connection()
++        r.at(10, False, False)
++        r.at(10 + 2 * M - 1, False, False)
++        r.assert_no_login()
++        r.at(10 + 2 * M, False, False)
++        self.assertEqual(r.clients.credentials, [])
++        r.assert_login_shown()
++
++
++class TestTick(unittest.TestCase):
++    """Review #3: a pause the person just pressed must not wait five seconds
++    for the screensaver to appear, or to clear."""
++
++    def test_idle_ticks_slowly(self):
++        r = Rig(signed_in=False)
++        r.player.has_video.return_value = False
++        self.assertEqual(r.rt.step(), TICK_S)
++
++    def test_a_loaded_video_ticks_fast(self):
++        r = Rig()
++        r.player.has_video.return_value = True
++        self.assertEqual(r.rt.step(), FAST_TICK_S)
++
++
++class TestStart(unittest.TestCase):
++    def test_off_starts_nothing(self):
++        from jellyfin_mpv_shim import kiosk_runtime
++        from jellyfin_mpv_shim.conf import settings
++        with mock.patch.object(settings, "kiosk_server", ""):
++            self.assertIsNone(kiosk_runtime.start_if_enabled(mock.Mock()))
++
++    def test_app_starts_the_runtime(self):
++        import inspect
++        from jellyfin_mpv_shim import mpv_shim
++        src = inspect.getsource(mpv_shim)
++        self.assertIn("start_if_enabled(", src)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# hearth-tv@.service's ExecStart. Builds the shim's configuration for the user
+# the unit runs as, points mpv's sound at the HDMI port the TV is on, then
+# hands the seat to cage and the shim.
+#
+# Configuration, in the order it is applied:
+#   1. /usr/share/hearth-tv/conf.json  the package's defaults
+#   2. /etc/hearth/tv.json             this household's: kiosk_server,
+#                                      player_name, and any other shim key
+# The result is merged into ~/.config/jellyfin-mpv-shim/conf.json by
+# merge-conf: keys set here win, keys the shim wrote itself are kept. The
+# shim writes conf.json back in its own full form when it exits, so this runs
+# before every start and never while the shim runs.
+#
+# The shim's conf.json leaves audio_device unset, so mpv.conf decides, and
+# mpv.conf includes the file written here. Moving the cable to the other port
+# takes a restart of the unit.
+set -uo pipefail
+
+LIB=${HEARTH_TV_LIB:-/usr/lib/hearth-tv}
+SHARE=${HEARTH_TV_SHARE:-/usr/share/hearth-tv}
+HOUSEHOLD=${HEARTH_TV_CONF:-/etc/hearth/tv.json}
+SHIM=${HEARTH_TV_SHIM:-/opt/hearth-tv/bin/jellyfin-mpv-shim}
+CAGE=${HEARTH_TV_CAGE:-/usr/bin/cage}
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+CONFIG_DIR="${HOME:?hearth-tv: HOME is not set}/.config/jellyfin-mpv-shim"
+AUDIO_CONF="$XDG_RUNTIME_DIR/jellyfin-tv-audio.conf"
+
+if [ ! -r "$HOUSEHOLD" ]; then
+  echo "hearth-tv: $HOUSEHOLD is missing or not readable by $(id -un)." >&2
+  echo "hearth-tv: create it with at least {\"kiosk_server\": \"https://jellyfin.example.com\", \"player_name\": \"My TV\"}" >&2
+  exit 78 # EX_CONFIG
+fi
+
+mkdir -p "$CONFIG_DIR" || exit 1
+WANTED=$(mktemp "$CONFIG_DIR/.wanted.XXXXXX") || exit 1
+trap 'rm -f "$WANTED"' EXIT
+
+# Defaults, then the household's keys on top. A household file that is not a
+# JSON object stops the TV with a message rather than a half-merged config.
+if ! python3 - "$SHARE/conf.json" "$HOUSEHOLD" "$XDG_RUNTIME_DIR" >"$WANTED" <<'PY'
+import json, sys
+
+defaults_path, household_path, runtime_dir = sys.argv[1:4]
+with open(defaults_path) as f:
+    conf = json.load(f)
+try:
+    with open(household_path) as f:
+        household = json.load(f)
+except ValueError as e:
+    sys.exit("hearth-tv: %s is not valid JSON: %s" % (household_path, e))
+if not isinstance(household, dict):
+    sys.exit("hearth-tv: %s must hold a JSON object" % household_path)
+conf.update(household)
+# The runtime directory differs per uid, so the defaults carry a placeholder.
+for k, v in conf.items():
+    if isinstance(v, str):
+        conf[k] = v.replace("${XDG_RUNTIME_DIR}", runtime_dir)
+json.dump(conf, sys.stdout, indent=4)
+PY
+then
+  exit 78
+fi
+
+python3 "$LIB/merge-conf" "$WANTED" "$CONFIG_DIR/conf.json" >/dev/null || exit 1
+
+# mpv.conf: the same text on every start, with the two per-user paths filled in.
+sed -e "s#@CONFIG_DIR@#$CONFIG_DIR#g" -e "s#@RUNTIME_DIR@#$XDG_RUNTIME_DIR#g" \
+  "$SHARE/mpv.conf" >"$CONFIG_DIR/mpv.conf" || exit 1
+
+if card=$("$LIB/tv-hdmi-card"); then
+  echo "hearth-tv: sound on $card"
+  printf 'audio-device=alsa/hdmi:CARD=%s,DEV=0\n' "$card" >"$AUDIO_CONF"
+else
+  # mpv's own default is better than no picture at all.
+  echo "hearth-tv: no HDMI sound card found, leaving mpv's default" >&2
+  rm -f "$AUDIO_CONF"
+fi
+
+exec "$CAGE" -- "$SHIM" --config "$CONFIG_DIR"

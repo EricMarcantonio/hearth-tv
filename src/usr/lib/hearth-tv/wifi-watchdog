@@ -1,0 +1,190 @@
+#!/bin/bash
+# A TV Pi's network watchdog: run from wifi-watchdog.timer, once a minute.
+#
+# Measured 2026-10-22 -> 2026-10-24: a TV Pi's wifi link went down at
+# 05:56 and never came back. Nothing noticed. NetworkManager kept a
+# disconnected device, tailscaled kept retrying into nothing, and the shim sat
+# on its "Waiting for the server…" splash for two days until the box was
+# unplugged by hand. Nothing recorded why either: the image runs journald
+# volatile (Storage=volatile) and, measured 2026-10-25, ignores Storage
+# entirely - setting Storage=persistent, even Storage=none, changed nothing - so
+# its logs die with the boot that was needed to recover it.
+#
+# So the watchdog is also the record: every boot and every action it takes is
+# appended to /var/log/wifi-watchdog.log, which is on the card and survives the
+# reboot. A healthy network writes one boot line and then nothing.
+#
+# What it does, once a minute: if there is no default route it brings the wifi
+# connection up; if Tailscale is installed and tailscaled is not Running it
+# restarts it; after 5 minutes without a route, or 3 tries at tailscaled, it
+# reboots. Without the tailscale command the Tailscale checks are skipped. A reboot is safe and
+# cheap here - nothing is stored on the Pi (the Jellyfin login lives in memory
+# only), and one reboot is what recovered it by hand.
+#
+# Exit status: 0 = the network is up and tailscaled Running; 1 = still broken
+# after doing what it can. `--status` only reports and never acts, and never
+# writes, so the test suite can ask it.
+set -uo pipefail
+
+# The NetworkManager connection to bring up; empty = the first wifi connection
+# NetworkManager has. Set it in /etc/hearth/wifi-watchdog.env.
+WIFI_CONN=${WIFI_CONN:-}
+WIFI_IFACE=${WIFI_IFACE:-wlan0}
+WIRED_IFACE=${WIRED_IFACE:-eth0}
+# Failures in a row before a reboot: five minutes of a dead link. Long enough
+# that NetworkManager's own retry wins, short enough that the TV is never off
+# for long.
+FAIL_MAX=${FAIL_MAX:-5}
+TS_FAIL_MAX=${TS_FAIL_MAX:-3}
+# Overridable so the test suite can drive the failure paths somewhere harmless.
+STATE=${STATE:-/run/wifi-watchdog}
+LOG=${LOG:-/var/log/wifi-watchdog.log}
+BOOT_DIR=${BOOT_DIR:-/var/lib/wifi-watchdog}
+BOOT_ID=$BOOT_DIR/boot-id
+BOOT_EPOCH=$BOOT_DIR/boot-epoch
+LOG_MAX=${LOG_MAX:-262144}
+
+# One line per event, no more than LOG_MAX bytes: keep the last half when it
+# grows past that, so a flapping link for weeks cannot fill the card.
+log() {
+  printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG" 2>/dev/null || return 0
+  if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt "$LOG_MAX" ]; then
+    tail -c $((LOG_MAX / 2)) "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  fi
+}
+
+# Kept for the operators reading a terminal; the log has the same text.
+say() { printf 'wifi-watchdog: %s\n' "$*"; log "$*"; }
+
+wired_carrier() { [ "$(cat "/sys/class/net/$WIRED_IFACE/carrier" 2>/dev/null)" = 1 ]; }
+
+# 100 is NetworkManager's "connected"; the word after it varies by version.
+wifi_state() {
+  nmcli -g GENERAL.STATE device show "$WIFI_IFACE" 2>/dev/null | awk '{print $1}'
+}
+
+# Link quality and level out of /proc/net/wireless, e.g. "43. -67.". The level
+# is what says whether a drop was a marginal link or something else.
+wifi_signal() {
+  local s
+  s=$(awk -v i="$WIFI_IFACE" '$1 == i":" { print "quality=" $3 " level=" $4 }' \
+        /proc/net/wireless 2>/dev/null)
+  # An unassociated radio has no row at all; say so rather than "()".
+  printf '%s' "${s:-no radio stats}"
+}
+
+has_default_route() { ip -4 route show default 2>/dev/null | grep -q .; }
+
+have_tailscale() { command -v tailscale >/dev/null 2>&1; }
+
+tailscale_state() {
+  have_tailscale || { echo absent; return; }
+  tailscale status --json 2>/dev/null | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("BackendState", "unknown"))
+except Exception:
+    print("unknown")'
+}
+
+# A default route is the whole test: without one the TV reaches neither
+# Jellyfin nor the tailnet, whatever the link says. A wlan0 that DHCP left
+# addressless looks exactly like that, and so does a radio that dropped.
+network_ok() {
+  has_default_route && { wired_carrier || [ "$(wifi_state)" = 100 ]; }
+}
+
+tailscale_ok() { ! have_tailscale || [ "$(tailscale_state)" = Running ]; }
+
+# The connection nmcli is told to bring up.
+wifi_conn() {
+  if [ -n "$WIFI_CONN" ]; then printf '%s' "$WIFI_CONN"; return; fi
+  nmcli -t -f NAME,TYPE connection show 2>/dev/null |
+    awk -F: '$2 == "802-11-wireless" {print $1; exit}'
+}
+
+count() { cat "$STATE.$1" 2>/dev/null || echo 0; }
+set_count() { printf '%s\n' "$2" > "$STATE.$1"; }
+clear_count() { rm -f "$STATE.$1"; }
+
+# The boot record: one line the first time this script runs after a boot, with
+# how long the previous boot lasted. A reboot the watchdog asked for is in the
+# log as "rebooting"; a power cut shows up as a boot line with no such line
+# before it.
+record_boot() {
+  local id now prev
+  id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 0
+  [ -f "$BOOT_ID" ] && [ "$(cat "$BOOT_ID" 2>/dev/null)" = "$id" ] && return 0
+  mkdir -p "${BOOT_ID%/*}" 2>/dev/null
+  now=$(date +%s)
+  prev=$(cat "$BOOT_EPOCH" 2>/dev/null || echo "")
+  if [ -n "$prev" ]; then
+    say "boot: up $(cut -d. -f1 /proc/uptime)s, kernel $(uname -r)," \
+        "throttled=$(vcgencmd get_throttled 2>/dev/null || echo unknown)," \
+        "previous boot started $(date -d "@$prev" -Is) and ran $(( (now - prev) / 60 )) min"
+  else
+    say "boot: up $(cut -d. -f1 /proc/uptime)s, kernel $(uname -r)," \
+        "throttled=$(vcgencmd get_throttled 2>/dev/null || echo unknown)"
+  fi
+  printf '%s\n' "$id" > "$BOOT_ID"
+  printf '%s\n' "$now" > "$BOOT_EPOCH"
+}
+
+if [ "${1:-}" = "--status" ]; then
+  printf 'wired_carrier=%s\n' "$(wired_carrier && echo yes || echo no)"
+  printf 'wifi_state=%s\n' "$(wifi_state)"
+  printf 'wifi_signal=%s\n' "$(wifi_signal)"
+  printf 'default_route=%s\n' "$(has_default_route && echo yes || echo no)"
+  printf 'tailscale=%s\n' "$(tailscale_state)"
+  printf 'link_fails=%s\n' "$(count link)"
+  printf 'tailscale_fails=%s\n' "$(count tailscale)"
+  printf 'log=%s\n' "$LOG"
+  network_ok && tailscale_ok
+  exit
+fi
+
+record_boot
+
+if ! network_ok; then
+  fails=$(( $(count link) + 1 ))
+  set_count link "$fails"
+  if wired_carrier; then
+    say "the wire has a carrier but no default route; re-upping $(wifi_conn)" \
+        "($(wifi_signal)) (link fail $fails/$FAIL_MAX)"
+  else
+    say "wlan0 is in state $(wifi_state) with no default route ($(wifi_signal));" \
+        "bringing $(wifi_conn) up (link fail $fails/$FAIL_MAX)"
+  fi
+  # up, not down/up: NetworkManager keeps the PSK, and on a link that is still
+  # associated this is a re-association rather than a fresh DHCP round trip.
+  nmcli connection up "$(wifi_conn)" >/dev/null 2>&1
+  sleep 5
+  if network_ok; then
+    say "network is back ($(wifi_signal))"
+    clear_count link
+  elif [ "$fails" -ge "$FAIL_MAX" ]; then
+    say "no network after $fails tries; rebooting"
+    clear_count link
+    systemctl reboot
+    exit 0
+  else
+    exit 1
+  fi
+fi
+
+have_tailscale || exit 0
+ts=$(tailscale_state)
+if [ "$ts" = Running ]; then
+  clear_count tailscale
+  exit 0
+fi
+fails=$(( $(count tailscale) + 1 ))
+set_count tailscale "$fails"
+if [ "$fails" -ge "$TS_FAIL_MAX" ]; then
+  say "tailscaled is $ts after $fails restarts; rebooting"
+  clear_count tailscale
+  systemctl reboot
+  exit 0
+fi
+say "tailscaled is $ts, not Running; restarting it ($fails/$TS_FAIL_MAX)"
+systemctl restart tailscaled
+exit 1
