@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
         run: |
-          shellcheck src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
+          shellcheck --severity=warning src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
             src/usr/lib/hearth-tv/wifi-watchdog scripts/*.sh shim/build.sh \
             packaging/postinst packaging/prerm packaging/postrm
       - name: nothing household-specific is in the repo

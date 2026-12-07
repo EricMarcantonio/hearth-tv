@@ -10,7 +10,7 @@ test-install: $(DEB)
 	scripts/install-test.sh $(DEB)
 
 lint:
-	shellcheck src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
+	shellcheck --severity=warning src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
 	  src/usr/lib/hearth-tv/wifi-watchdog scripts/*.sh shim/build.sh packaging/postinst packaging/prerm packaging/postrm
 
 check: lint

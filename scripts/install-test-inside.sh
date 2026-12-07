@@ -30,7 +30,7 @@ fi
 # The watchdog timer is enabled by the package, the TV instance is not.
 [ -L /etc/systemd/system/timers.target.wants/hearth-tv-wifi-watchdog.timer ] \
   || fail "watchdog timer not enabled"
-ls /etc/systemd/system/multi-user.target.wants/ 2>/dev/null | grep -q '^hearth-tv@' \
+compgen -G '/etc/systemd/system/multi-user.target.wants/hearth-tv@*' >/dev/null \
   && fail "hearth-tv@ must not be enabled by the package"
 
 # The launcher: no household file means a clear failure.
