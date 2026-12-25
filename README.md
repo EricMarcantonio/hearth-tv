@@ -61,8 +61,9 @@ Restart to apply a change: `sudo systemctl restart hearth-tv@<user>`.
 ### Wifi watchdog
 
 `hearth-tv-wifi-watchdog.timer` runs `/usr/lib/hearth-tv/wifi-watchdog` once a
-minute: with no default route it brings the wifi connection up, and after
-five minutes of failure it reboots. If the `tailscale` command exists it also
+minute: with no default route, or when neither the router nor the Jellyfin
+server answers, it brings the connection up again, and after five minutes of
+failure it reboots. A router that stays off costs one reboot, not a loop. If the `tailscale` command exists it also
 restarts a stuck `tailscaled`. Its log is `/var/log/wifi-watchdog.log`. To pick
 the NetworkManager connection (the default is the first wifi connection),
 create `/etc/hearth/wifi-watchdog.env` with `WIFI_CONN=<connection name>`.
