@@ -14,9 +14,14 @@
 # appended to /var/log/wifi-watchdog.log, which is on the card and survives the
 # reboot. A healthy network writes one boot line and then nothing.
 #
-# What it does, once a minute: if there is no default route it brings the wifi
-# connection up; if Tailscale is installed and tailscaled is not Running it
-# restarts it; after 5 minutes without a route, or 3 tries at tailscaled, it
+# A route is not proof of a network. On 2026-12-22 a TV froze with its route in
+# place and nothing behind it, and a watchdog that only looked at the route saw
+# nothing wrong. So it also asks whether anything answers: the router, or
+# failing that the Jellyfin server.
+#
+# What it does, once a minute: if there is no default route, or nothing answers
+# over it, it brings the connection up again; if Tailscale is installed and
+# tailscaled is not Running it restarts it; after 5 minutes without a network, or 3 tries at tailscaled, it
 # reboots. Without the tailscale command the Tailscale checks are skipped. A reboot is safe and
 # cheap here - nothing is stored on the Pi (the Jellyfin login lives in memory
 # only), and one reboot is what recovered it by hand.
@@ -43,6 +48,7 @@ BOOT_DIR=${BOOT_DIR:-/var/lib/wifi-watchdog}
 BOOT_ID=$BOOT_DIR/boot-id
 BOOT_EPOCH=$BOOT_DIR/boot-epoch
 LOG_MAX=${LOG_MAX:-262144}
+TV_JSON=${TV_JSON:-/etc/hearth/tv.json}
 
 # One line per event, no more than LOG_MAX bytes: keep the last half when it
 # grows past that, so a flapping link for weeks cannot fill the card.
@@ -86,12 +92,36 @@ except Exception:
     print("unknown")'
 }
 
-# A default route is the whole test: without one the TV reaches neither
-# Jellyfin nor the tailnet, whatever the link says. A wlan0 that DHCP left
+# The link's own test is a default route: without one the TV reaches neither
+# Jellyfin nor the tailnet, whatever the radio says. A wlan0 that DHCP left
 # addressless looks exactly like that, and so does a radio that dropped.
-network_ok() {
+link_ok() {
   has_default_route && { wired_carrier || [ "$(wifi_state)" = 100 ]; }
 }
+
+# The router and the interface of the route in use: the lowest metric is first.
+route_field() {
+  ip -4 route show default 2>/dev/null |
+    awk -v f="$1" 'NR == 1 { for (i = 1; i < NF; i++) if ($i == f) print $(i + 1) }'
+}
+
+server_url() {
+  python3 -c 'import json, sys
+print(json.load(open(sys.argv[1])).get("kiosk_server", ""))' "$TV_JSON" 2>/dev/null
+}
+
+# Either one is enough. Some routers ignore ping, and a server that is switched
+# off is not this TV's network failing. Any HTTP answer counts, and nothing is
+# sent, so an expired certificate or a wrong clock (-k) does not matter.
+anything_answers() {
+  local gw url
+  gw=$(route_field via)
+  [ -n "$gw" ] && ping -c 2 -W 2 -q "$gw" >/dev/null 2>&1 && return 0
+  url=$(server_url)
+  [ -n "$url" ] && curl -sk -m 5 -o /dev/null "$url"
+}
+
+network_ok() { link_ok && anything_answers; }
 
 tailscale_ok() { ! have_tailscale || [ "$(tailscale_state)" = Running ]; }
 
@@ -134,6 +164,7 @@ if [ "${1:-}" = "--status" ]; then
   printf 'wifi_state=%s\n' "$(wifi_state)"
   printf 'wifi_signal=%s\n' "$(wifi_signal)"
   printf 'default_route=%s\n' "$(has_default_route && echo yes || echo no)"
+  printf 'answers=%s\n' "$(anything_answers && echo yes || echo no)"
   printf 'tailscale=%s\n' "$(tailscale_state)"
   printf 'link_fails=%s\n' "$(count link)"
   printf 'tailscale_fails=%s\n' "$(count tailscale)"
@@ -144,23 +175,40 @@ fi
 
 record_boot
 
-if ! network_ok; then
+if network_ok; then
+  clear_count link
+  # Since this boot something has answered, so silence later is a failure.
+  touch "$STATE.reached"
+else
   fails=$(( $(count link) + 1 ))
   set_count link "$fails"
-  if wired_carrier; then
-    say "the wire has a carrier but no default route; re-upping $(wifi_conn)" \
-        "($(wifi_signal)) (link fail $fails/$FAIL_MAX)"
+  conn=$(wifi_conn)
+  stalled=no
+  if link_ok; then
+    stalled=yes
+    dev=$(route_field dev)
+    conn=$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)
+    what="$dev has a route but nothing answers"
+  elif wired_carrier; then
+    what="the wire has a carrier but no default route"
   else
-    say "wlan0 is in state $(wifi_state) with no default route ($(wifi_signal));" \
-        "bringing $(wifi_conn) up (link fail $fails/$FAIL_MAX)"
+    what="$WIFI_IFACE is in state $(wifi_state) with no default route"
   fi
+  # A stall can last all night when the router is off: do not fill the log.
+  [ "$fails" -gt "$FAIL_MAX" ] ||
+    say "$what ($(wifi_signal)); bringing $conn up (link fail $fails/$FAIL_MAX)"
   # up, not down/up: NetworkManager keeps the PSK, and on a link that is still
   # associated this is a re-association rather than a fresh DHCP round trip.
-  nmcli connection up "$(wifi_conn)" >/dev/null 2>&1
+  nmcli connection up "$conn" >/dev/null 2>&1
   sleep 5
   if network_ok; then
     say "network is back ($(wifi_signal))"
     clear_count link
+    touch "$STATE.reached"
+  elif [ "$stalled" = yes ] && [ ! -e "$STATE.reached" ]; then
+    # Nothing has answered since boot, so a reboot already failed to help: the
+    # router is probably off. Keep trying the link, but do not reboot in a loop.
+    exit 1
   elif [ "$fails" -ge "$FAIL_MAX" ]; then
     say "no network after $fails tries; rebooting"
     clear_count link

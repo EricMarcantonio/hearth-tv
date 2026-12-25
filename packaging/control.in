@@ -5,7 +5,7 @@ Priority: optional
 Architecture: arm64
 Installed-Size: @SIZE@
 Maintainer: Eric Marcantonio <noreply@users.noreply.github.com>
-Depends: alsa-utils, cage, ffmpeg, iproute2, libmpv2, mpv, python3 (>= 3.13), python3 (<< 3.14)
+Depends: alsa-utils, cage, curl, ffmpeg, iproute2, iputils-ping, libmpv2, mpv, python3 (>= 3.13), python3 (<< 3.14)
 Recommends: network-manager
 Suggests: tailscale
 Homepage: https://github.com/EricMarcantonio/hearth-tv
@@ -18,5 +18,5 @@ Description: Jellyfin TV client for the Raspberry Pi (kiosk build of jellyfin-mp
  .
  The shim is upstream's pinned release plus a small kiosk patch. A systemd
  template unit, hearth-tv@<user>.service, runs it; a timer-driven watchdog
- brings a dead wifi link back. The household's own settings live in
+ brings a dead or stalled network back. The household's own settings live in
  /etc/hearth/tv.json.

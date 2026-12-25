@@ -18,6 +18,8 @@ jobs:
           shellcheck --severity=warning src/usr/lib/hearth-tv/jellyfin-tv-start src/usr/lib/hearth-tv/tv-hdmi-card \
             src/usr/lib/hearth-tv/wifi-watchdog scripts/*.sh shim/build.sh \
             packaging/postinst packaging/prerm packaging/postrm
+      - name: the network watchdog, with fake network commands
+        run: scripts/watchdog-test.sh
       - name: nothing household-specific is in the repo
         run: scripts/check-public.sh
 
